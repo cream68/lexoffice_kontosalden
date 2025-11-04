@@ -18,7 +18,7 @@ def parse_german_number(val) -> float:
 
 def format_euro(val: float, for_pdf: bool = False) -> str:
     formatted = f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-    return formatted if for_pdf else f"{formatted}€"
+    return formatted if for_pdf else f"{formatted} €"
 
 
 # ---------- DataFrame-Aufbereitung ----------

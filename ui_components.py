@@ -52,6 +52,7 @@ def sidebar_inputs(df: pd.DataFrame) -> Tuple[str, bool, Optional[Tuple[str, str
 def render_metrics_and_table(df_view: pd.DataFrame) -> None:
     """Zeigt Kennzahlen & Tabelle (inkl. Gegenkonto-Text) an."""
     dfv = df_view.copy()
+    dfv["Datum"] = pd.to_datetime(dfv["Datum"].replace("", pd.NA), errors="coerce", dayfirst=True).dt.date
     dfv["Soll_raw"] = dfv["Soll"].apply(parse_german_number) if "Soll" in dfv.columns else 0.0
     dfv["Haben_raw"] = dfv["Haben"].apply(parse_german_number) if "Haben" in dfv.columns else 0.0
 

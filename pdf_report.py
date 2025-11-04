@@ -1,193 +1,359 @@
 # buchhaltung_app/pdf_report.py
 from __future__ import annotations
 
-from typing import List
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Iterable, List, Optional, Tuple
 
 import pandas as pd
-from fpdf import FPDF
-from fpdf.table import Table  # optional import; 'self.table(...)' reicht eigentlich
-from fpdf.fonts import FontFace
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
+from reportlab.platypus import (
+    BaseDocTemplate,
+    Frame,
+    PageTemplate,
+    Paragraph,
+    Spacer,
+    Table,
+    TableStyle,
+    PageBreak,
+    Flowable,
+)
+from reportlab.platypus.tableofcontents import TableOfContents
 
-from processing import parse_german_number, format_euro
+from reportlab.lib import colors
+
+from processing import format_euro
+
+# Optional: robustes Parsen deutsch formatierter Zahlen-Serien
+try:
+    from processing import parse_german_number_series as _parse_de_series
+except Exception:
+    def _parse_de_series(s: pd.Series) -> pd.Series:
+        s = s.astype(str)
+        s = s.str.replace("\u00A0", "", regex=False).str.replace(" ", "", regex=False)
+        s = s.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
+        return pd.to_numeric(s, errors="coerce")
+
+# ---------- Schriften (Calibri wenn da, sonst Helvetica) ----------
+_BASE_FONT = "Helvetica"
+try:
+    pdfmetrics.registerFont(TTFont("Calibri", "Calibri.ttf"))
+    pdfmetrics.registerFont(TTFont("Calibri-Bold", "Calibri Bold.ttf"))
+    _BASE_FONT = "Calibri"
+except Exception:
+    _BASE_FONT = "Helvetica"
 
 
-class PDFReport(FPDF):
-    """
-    PDF-Report mit:
-      - optionalen Bookmarks je Konto (falls von fpdf2 unterstützt)
-      - internem TOC-Speicher (write_toc_page schreibt dieses aus)
-      - Tabelle mit 'Gegenkonto-Text' direkt nach 'Gegenkonto'
-    """
-
+# ---------- Canvas mit Seitenzahlen "Seite X / Y" ----------
+class _NumberedCanvas(canvas.Canvas):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.toc: List[dict] = []
+        self._saved_page_states = []
 
-    # ---- Kopfzeile ----
-    def header(self):
-        from datetime import datetime
+    def showPage(self):
+        self._saved_page_states.append(dict(self.__dict__))
+        self._startPage()
 
-        # kleine Kopfzeile mit Datum & Seitennummer
-        self.set_font("Arial", "", 9)
-        date_str = datetime.today().strftime("%d.%m.%Y")
-        page_info = f"Seite {self.page_no()} von {{nb}}"
-        self.cell(0, 5, f"{date_str}    {page_info}", ln=True, align="R")
-        self.ln(5)
+    def save(self):
+        page_count = len(self._saved_page_states)
+        for state in self._saved_page_states:
+            self.__dict__.update(state)
+            self._draw_page_number(page_count)
+            super().showPage()
+        super().save()
 
-        # Dokumenttitel
-        self.set_font("Arial", "B", 12)
-        self.cell(0, 10, self.title, ln=True, align="L")
-        self.ln(2)
+    def _draw_page_number(self, page_count: int):
+        txt = f"Seite {self._pageNumber} / {page_count}"
+        self.setFont(_BASE_FONT, 9)
+        w = self.stringWidth(txt, _BASE_FONT, 9)
+        self.drawString(self._pagesize[0] - 12 * mm - w, 10 * mm, txt)
 
-    # ---- Bookmarks / TOC ----
-    def add_top_bookmark(self, title: str):
-        if hasattr(self, "bookmark"):
-            try:
-                self.bookmark(title, level=0, y=self.get_y())
-            except Exception:
-                pass
 
-    def _add_bookmark(self, title: str, level: int = 1):
-        if hasattr(self, "bookmark"):
-            try:
-                self.bookmark(title, level=level, y=self.get_y())
-            except Exception:
-                pass
+# ---------- Seitenkopf ----------
+def _on_page(c: canvas.Canvas, doc: "._DocWithTOC", title: str):
+    y = doc.height + doc.topMargin + 6
+   # --- Datum (links) ---
+    c.setFont(_BASE_FONT, 9)
+    date_txt = datetime.today().strftime("%d.%m.%Y")
+    c.drawString(12 * mm, y, date_txt)
 
-    def _add_toc_entry(self, title: str, level: int = 1, link: int | None = None):
-        self.toc.append({"title": title, "level": level, "page": self.page_no(), "link": link})
+    # --- Firma (rechts) ---
+    company_txt = "Kontosalden - Ingenieurbüro Dr. Schiebl GmbH Kontoauszug aus Lexoffce"
+    w_company = c.stringWidth(company_txt, _BASE_FONT, 9)
+    c.drawString(doc.leftMargin + doc.width - w_company, y, company_txt)
 
-    def _normalize_text(self, v) -> str:
-        return "" if v is None else str(v)
 
-    # ---- TOC-Seite schreiben (am Ende anfügen oder – wenn insert_page verfügbar – vorne einfügen) ----
-    def write_toc_page(self, heading: str = "Inhalt", position: str = "auto"):
-        can_insert = hasattr(self, "insert_page")
-        if position not in ("front", "end", "auto"):
-            position = "auto"
-        if position == "auto":
-            position = "front" if can_insert else "end"
+# ---------- DocTemplate sammelt TOC + Bookmarks ----------
+class _DocWithTOC(BaseDocTemplate):
+    def afterFlowable(self, flowable: Flowable) -> None:
+        if getattr(flowable, "_is_konto_heading", False):
+            title = flowable.getPlainText()
+            level = getattr(flowable, "outlineLevel", 0)
+            dest = getattr(flowable, "_bookmarkName", None)
+            if dest:
+                self.canv.bookmarkPage(dest)
+                self.canv.addOutlineEntry(title, dest, level=level, closed=False)
+            self.notify("TOCEntry", (level, title, self.page, dest))
 
-        if position == "front" and can_insert:
-            self.insert_page(index=1)
-            page_offset = 1
-        else:
-            self.add_page()
-            page_offset = 0
 
-        self.set_font("Arial", "B", 16)
-        self.cell(0, 10, heading, ln=True)
-        self.ln(2)
+# ---------- Konfiguration ----------
+@dataclass
+class PDFReportConfig:
+    title: str = "Konto Auswertung"
+    pagesize: tuple = A4
+    left_margin_mm: float = 12
+    right_margin_mm: float = 12
+    top_margin_mm: float = 16
+    bottom_margin_mm: float = 15
+    base_font: str = _BASE_FONT
+    body_size: int = 8
+    small_size: int = 7
+    h1_size: int = 16
+    h2_size: int = 12
 
-        self.set_font("Arial", "", 11)
-        left = self.l_margin
-        right = self.r_margin
-        page_w = self.w - left - right
-        dot_w = self.get_string_width(".")
-        page_num_w = self.get_string_width("000")
 
-        for entry in self.toc:
-            title = entry["title"]
-            level = entry["level"]
-            page_show = entry["page"] + page_offset
-            link_id = entry["link"]
+# ---------- Hauptklasse ----------
+class PDFReport:
+    """
+    - Seitenkopf + Seite X / Y
+    - TOC + klickbare Bookmarks
+    - Mehrzeilige Zellen via Paragraph (kein hartes Abschneiden)
+    - Robuste Summenbildung aus String-/Numeric-Spalten
+    """
 
-            indent = 6 * max(level - 1, 0)
-            self.set_x(left + indent)
+    def __init__(self, config: Optional[PDFReportConfig] = None):
+        self.cfg = config or PDFReportConfig()
+        self.story: List[Flowable] = []
+        self.toc = TableOfContents()
+        self.toc.useHyperlinks = True
 
-            title_w = self.get_string_width(title)
-            dots_space = page_w - indent - title_w - page_num_w - 4
-            dots_count = max(0, int(dots_space // dot_w))
-            dots = "." * dots_count
-
-            self.cell(title_w + 2, 6, title, border=0, ln=0, link=link_id)
-            self.cell(self.get_string_width(dots) + 2, 6, dots, border=0, ln=0)
-            self.cell(page_num_w, 6, str(page_show), border=0, ln=1, align="R", link=link_id)
-
-    # ---- Tabellendarstellung ----
-    def render_table(self, konto: str, kontobezeichnung: str, df: pd.DataFrame):
-        title = f"Konto: {konto}" + (f" - {kontobezeichnung}" if kontobezeichnung else "")
-
-        # Bookmark & TOC link
-        if hasattr(self, "bookmark"):
-            try:
-                self.bookmark(title, level=1, y=self.get_y())
-            except Exception:
-                pass
-        link_id = self.add_link()
-        self.set_link(link_id, y=self.get_y(), page=self.page_no())
-        self.toc.append({"title": title, "level": 1, "page": self.page_no(), "link": link_id})
-
-        # Abschnittstitel
-        self.set_font("Arial", "B", 9)
-        self.cell(0, 8, title, ln=True)
-
-        # Basis-Schrift für Tabelleninhalt
-        self.set_font("Arial", "", 8)
-
-        # Styles (ALLE als FontFace!)
-        header_style = FontFace(emphasis="B", fill_color=(230, 230, 230), color=(0, 0, 0))
-        zebra_odd    = FontFace(fill_color=(245, 245, 245))
-        zebra_even   = None
-        totals_style = FontFace(emphasis="B", fill_color=(220, 240, 220))
-
-        # Spalten/Headers
-        headers = [
-            "Datum", "Liefer-D.", "bezahlt am", "Beleg-Nr.", "Text",
-            "Gegenk.", "Gegenk.-Text", "Soll", "Haben"
+        styles = getSampleStyleSheet()
+        self.style_body = ParagraphStyle(
+            "Body",
+            parent=styles["BodyText"],
+            fontName=self.cfg.base_font,
+            fontSize=self.cfg.body_size,
+            leading=self.cfg.body_size,
+            spaceAfter=2,
+        )
+        self.style_small = ParagraphStyle(
+            "BodySmall",
+            parent=self.style_body,
+            fontSize=self.cfg.small_size,
+            leading=self.cfg.small_size + 2,
+        )
+        self.style_h1 = ParagraphStyle(
+            "H1",
+            parent=styles["Heading1"],
+            fontName=self.cfg.base_font,
+            fontSize=self.cfg.h1_size,
+            leading=self.cfg.h1_size + 2,
+            spaceAfter=10,
+        )
+        self.style_h2 = ParagraphStyle(
+            "H2",
+            parent=styles["Heading2"],
+            fontName=self.cfg.base_font,
+            fontSize=self.cfg.h2_size,
+            leading=self.cfg.h2_size + 2,
+            spaceBefore=10,
+            spaceAfter=6,
+        )
+        self.toc.levelStyles = [
+            ParagraphStyle(
+                "TOCLevel1",
+                fontName=self.cfg.base_font,
+                fontSize=11,
+                leftIndent=0,
+                firstLineIndent=-18,
+                leading=13,
+                spaceBefore=1,
+                spaceAfter=1,
+            )
         ]
 
-        # Spaltenbreiten: A4 (210mm) – Standardränder 10/10 → ~190mm
-        printable_w = self.w - self.l_margin - self.r_margin
-        col_widths = [15, 15, 15, 15, 30, 10, 30, 15, 15]
-        # robust skalieren, falls Margins anders sind
-        total_w = sum(col_widths)
-        if abs(total_w - printable_w) > 0.1 and total_w > 0:
-            scale = printable_w / total_w
-            col_widths = [w * scale for w in col_widths]
+        # Tabellen-Zellenstil (mehrzeilig)
+        self.table_para = ParagraphStyle(
+            "table_cell",
+            fontName=self.cfg.base_font,
+            fontSize=self.cfg.small_size,
+            leading=self.cfg.small_size + 2,
+            # Optionales Verhalten bei langen Wörtern:
+            # wordWrap="CJK",  # falls extrem lange Zeichenfolgen umbrechen sollen
+        )
 
-        aligns = ("L", "L", "L", "L", "L", "L", "L", "R", "R")
+    # ---- Doku-Lifecycle
+    def start_document(self, path: str) -> _DocWithTOC:
+        doc = _DocWithTOC(
+            path,
+            pagesize=self.cfg.pagesize,
+            leftMargin=self.cfg.left_margin_mm * mm,
+            rightMargin=self.cfg.right_margin_mm * mm,
+            topMargin=self.cfg.top_margin_mm * mm,
+            bottomMargin=self.cfg.bottom_margin_mm * mm,
+            title=self.cfg.title,
+        )
+        frame = Frame(
+            doc.leftMargin, doc.bottomMargin, doc.width, doc.height,
+            id="normal", leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0
+        )
+        template = PageTemplate(
+            id="PageWithHeader",
+            frames=[frame],
+            onPage=lambda canv, d=doc: _on_page(canv, d, self.cfg.title),
+        )
+        doc.addPageTemplates([template])
+        return doc
 
-        with self.table(
-            borders_layout="ALL",
-            col_widths=col_widths,
-            text_align=aligns,
-            line_height=5,
-        ) as table:
+    def start_toc(self, heading: str = "Inhalt") -> None:
+        self.story.append(Paragraph(self.cfg.title, self.style_h1))
+        self.story.append(Spacer(1, 6))
+        self.story.append(Paragraph(heading, self.style_h2))
+        self.story.append(Spacer(1, 4))
+        self.story.append(self.toc)
+        self.story.append(PageBreak())
 
-            # --- HEADER ----
-            table.row(headers, style=header_style)
+    def output(self, path: str) -> None:
+        doc = self.start_document(path)
+        doc.multiBuild(self.story, canvasmaker=_NumberedCanvas)
 
-            # --- DATA ROWS ---
-            for i, (_, row) in enumerate(df.iterrows()):
-                def fmt_date(v):
-                    d = pd.to_datetime(v, errors="coerce", dayfirst=True)
-                    return d.strftime("%d.%m.%Y") if pd.notna(d) else ""
+    # ---- kleine Helfer
+    @staticmethod
+    def _fmt_date(v) -> str:
+        try:
+            dt = pd.to_datetime(v, errors="coerce", dayfirst=True)
+            if pd.isna(dt):
+                return ""
+            return dt.strftime("%d.%m.%Y")
+        except Exception:
+            return ""
 
-                datum   = fmt_date(row.get("Datum"))
-                liefer  = fmt_date(row.get("Liefer-Datum")) or datum
-                bezahlt = fmt_date(row.get("bezahlt am"))
-                beleg   = str(row.get("Belegnummer") or "")
-                text    = str(row.get("Text") or "")
-                gegen   = str(row.get("Gegenk.") or row.get("Gegenkonto") or "")
-                gegen_t = str(row.get("Gegenkonto-Text") or "")
-                soll    = str(row.get("Soll") or "")
-                haben   = str(row.get("Haben") or "")
+    @staticmethod
+    def _s(v) -> str:
+        if v is None:
+            return ""
+        s = str(v)
+        return "" if s.lower() == "nan" else s
 
-                row_style = zebra_odd if (i % 2 == 1) else zebra_even
-                table.row(
-                    [datum, liefer, bezahlt, beleg, text, gegen, gegen_t, soll, haben],
-                    style=row_style,
-                )
+    @staticmethod
+    def _escape(s: str) -> str:
+        s = s or ""
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-            # --- Totals (berechnet aus df) ---
-            soll_sum  = float(df.get("Soll",  pd.Series([], dtype=object)).apply(parse_german_number).sum())
-            haben_sum = float(df.get("Haben", pd.Series([], dtype=object)).apply(parse_german_number).sum())
-            diff_sum  = soll_sum - haben_sum
+    # ---- ein Konto rendern
+    def render_konto_section(self, konto: str, kontobezeichnung: str, df: pd.DataFrame) -> None:
+        # Überschrift + Bookmark + TOC
+        heading_txt = f"Konto {konto}" + (f" — {kontobezeichnung}" if kontobezeichnung else "")
+        p = Paragraph(heading_txt, self.style_h2)
+        p._bookmarkName = f"konto-{konto}"
+        p._is_konto_heading = True
+        p.outlineLevel = 0
+        p.keepWithNext = True
+        self.story.append(p)
+        self.story.append(Spacer(1, 2))
 
-            total_soll_str  = format_euro(soll_sum,  for_pdf=True)
-            total_haben_str = format_euro(haben_sum, for_pdf=True)
-            diff_str        = format_euro(diff_sum,  for_pdf=True)
+        # Spalten
+        headers = ["Datum", "Beleg-Nr.", "Verwendungszweck",
+                   "GK", "Gegenkonto Name", "Soll", "Haben"]
+        rows: List[List] = [headers]
 
-            table.row(["", "", "", "", "Summe",      "", "", total_soll_str, total_haben_str], style=totals_style)
-            table.row(["", "", "", "", "Soll-Haben", "", "", diff_str,       ""              ], style=totals_style)
+        # Spaltenbreiten (mm → pt)
+        col_w_mm = [15, 20, 75, 10, 30, 20, 20]
+        col_w_pt = [w * mm for w in col_w_mm]
+
+        # Zeilen aufbauen
+        for _, r in df.iterrows():
+            datum   = self._fmt_date(r.get("Datum"))
+            beleg   = self._s(r.get("Belegnummer"))
+            text    = self._s(r.get("Verwendungszweck") or r.get("Text"))
+            gegen   = self._s(r.get("Gegenkonto") or r.get("Gegenk."))
+            gegen_t = self._s(r.get("Gegenkonto-Text") or r.get("Gegenkontoname"))
+            # Geldspalten als String (Formatierung optional vorher erledigen)
+            val_soll  = pd.to_numeric(r.get("Soll"), errors="coerce")
+            val_haben = pd.to_numeric(r.get("Haben"), errors="coerce")
+            soll  = format_euro(val_soll)
+            haben = format_euro(val_haben)
+
+            # Mehrzeilig per Paragraph (nur für lange Textfelder sinnvoll)
+            beleg_p = Paragraph(self._escape(beleg), self.table_para)
+            text_p    = Paragraph(self._escape(text), self.table_para)
+            gegen_t_p = Paragraph(self._escape(gegen_t), self.table_para)
+
+            rows.append([datum, beleg_p, text_p, gegen, gegen_t_p, soll, haben])
+
+        # Summen robust berechnen
+        if "Soll" in df.columns:
+            s_ser = df["Soll"] if pd.api.types.is_numeric_dtype(df["Soll"]) else _parse_de_series(df["Soll"])
+            soll_sum = float(pd.to_numeric(s_ser, errors="coerce").sum())
+        else:
+            soll_sum = 0.0
+
+        if "Haben" in df.columns:
+            h_ser = df["Haben"] if pd.api.types.is_numeric_dtype(df["Haben"]) else _parse_de_series(df["Haben"])
+            haben_sum = float(pd.to_numeric(h_ser, errors="coerce").sum())
+        else:
+            haben_sum = 0.0
+
+        diff_sum = soll_sum - haben_sum
+
+        # Kompakte Metrik-Tabelle
+        soll_sum_fmt  = format_euro(soll_sum)
+        haben_sum_fmt = format_euro(haben_sum)
+        diff_sum_fmt  = format_euro(diff_sum)
+
+        # Summenzeile hinzufügen
+        rows.append([
+            "", "", "Summe", "", "", soll_sum_fmt, haben_sum_fmt
+        ])
+        rows.append([
+            "", "", "Saldo", "", "", "", diff_sum_fmt
+        ])
+
+        # Datentabelle
+        tbl = Table(rows, colWidths=col_w_pt, repeatRows=1)
+        tbl.setStyle(TableStyle([
+            # Header
+            ("FONT", (0, 0), (-1, 0), self.cfg.base_font, self.cfg.body_size),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E4F4E4")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.black),
+
+            # Body
+            ("FONT", (0, 1), (-1, -1), self.cfg.base_font, self.cfg.small_size),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("ALIGN", (-2, 1), (-1, -1), "RIGHT"),
+            ("GRID", (0, 0), (-1, -1), 0.25, colors.black),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F5F5")]),
+
+            ("LEFTPADDING", (0, 0), (-1, -1), 2),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+            ("TOPPADDING", (0, 0), (-1, -1), 1),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+
+            # Summenzeile: letzte Zeile fett + Hintergrund
+            ("FONTNAME", (0, -2), (-1, -1), f"{self.cfg.base_font}-Bold"),
+            ("BACKGROUND", (0, -2), (-1, -1), colors.HexColor("#E4F4E4")),
+            ("TEXTCOLOR", (0, -2), (-1, -1), colors.black),
+            ("ALIGN", (-2, -2), (-1, -1), "RIGHT"),
+
+            ("LEFTPADDING", (0, 0), (-1, -1), 2),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+            ("TOPPADDING", (0, 0), (-1, -1), 1),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+        ]))
+        self.story.append(tbl)
+        self.story.append(Spacer(1, 8))
+
+    # ---- mehrere Konten rendern (wie zuvor)
+    def render_all(self, groups: Iterable[Tuple[str, str, pd.DataFrame]]):
+        """
+        groups: iterable of (konto, kontobezeichnung, df)
+        """
+        self.start_toc("Inhalt")
+        for konto, bezeichnung, df in groups:
+            self.render_konto_section(konto, bezeichnung, df)
