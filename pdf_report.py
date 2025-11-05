@@ -112,8 +112,8 @@ class PDFReportConfig:
     top_margin_mm: float = 16
     bottom_margin_mm: float = 15
     base_font: str = _BASE_FONT
-    body_size: int = 8
-    small_size: int = 7
+    body_size: int = 6
+    small_size: int = 5
     h1_size: int = 16
     h2_size: int = 12
 
@@ -260,11 +260,11 @@ class PDFReport:
 
         # Spalten
         headers = ["Datum", "Beleg-Nr.", "Verwendungszweck",
-                   "GK", "Gegenkonto Name", "Soll", "Haben"]
+                   "GK", "Gegenkonto Name", "Soll", "Haben", "Saldo kum."]
         rows: List[List] = [headers]
 
         # Spaltenbreiten (mm → pt)
-        col_w_mm = [15, 20, 75, 10, 30, 20, 20]
+        col_w_mm = [15, 15, 75, 10, 30, 15, 15, 15]
         col_w_pt = [w * mm for w in col_w_mm]
 
         # Zeilen aufbauen
@@ -277,15 +277,17 @@ class PDFReport:
             # Geldspalten als String (Formatierung optional vorher erledigen)
             val_soll  = pd.to_numeric(r.get("Soll"), errors="coerce")
             val_haben = pd.to_numeric(r.get("Haben"), errors="coerce")
+            saldo = pd.to_numeric(r.get("Saldo kumuliert"), errors="coerce")
             soll  = format_euro(val_soll)
             haben = format_euro(val_haben)
+            saldo = format_euro(saldo)
 
             # Mehrzeilig per Paragraph (nur für lange Textfelder sinnvoll)
             beleg_p = Paragraph(self._escape(beleg), self.table_para)
             text_p    = Paragraph(self._escape(text), self.table_para)
             gegen_t_p = Paragraph(self._escape(gegen_t), self.table_para)
 
-            rows.append([datum, beleg_p, text_p, gegen, gegen_t_p, soll, haben])
+            rows.append([datum, beleg_p, text_p, gegen, gegen_t_p, soll, haben, saldo])
 
         # Summen robust berechnen
         if "Soll" in df.columns:
@@ -309,10 +311,7 @@ class PDFReport:
 
         # Summenzeile hinzufügen
         rows.append([
-            "", "", "Summe", "", "", soll_sum_fmt, haben_sum_fmt
-        ])
-        rows.append([
-            "", "", "Saldo", "", "", "", diff_sum_fmt
+            "", "", "Summe", "", "", soll_sum_fmt, haben_sum_fmt,diff_sum_fmt
         ])
 
         # Datentabelle
@@ -326,7 +325,7 @@ class PDFReport:
             # Body
             ("FONT", (0, 1), (-1, -1), self.cfg.base_font, self.cfg.small_size),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("ALIGN", (-2, 1), (-1, -1), "RIGHT"),
+            ("ALIGN", (-3, 1), (-1, -1), "RIGHT"),
             ("GRID", (0, 0), (-1, -1), 0.25, colors.black),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F5F5")]),
 
@@ -336,10 +335,10 @@ class PDFReport:
             ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
 
             # Summenzeile: letzte Zeile fett + Hintergrund
-            ("FONTNAME", (0, -2), (-1, -1), f"{self.cfg.base_font}-Bold"),
-            ("BACKGROUND", (0, -2), (-1, -1), colors.HexColor("#E4F4E4")),
-            ("TEXTCOLOR", (0, -2), (-1, -1), colors.black),
-            ("ALIGN", (-2, -2), (-1, -1), "RIGHT"),
+            ("FONTNAME", (0, -1), (-1, -1), f"{self.cfg.base_font}-Bold"),
+            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E4F4E4")),
+            ("TEXTCOLOR", (0, -1), (-1, -1), colors.black),
+            ("ALIGN", (-3, -1), (-1, -1), "RIGHT"),
 
             ("LEFTPADDING", (0, 0), (-1, -1), 2),
             ("RIGHTPADDING", (0, 0), (-1, -1), 2),
