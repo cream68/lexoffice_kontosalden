@@ -330,7 +330,7 @@ if st.button("📄 Exportiere ausgewählte Konten als PDF"):
         st.download_button(
             label="📥 PDF herunterladen",
             data=pdf_bytes,
-            file_name=f"Kontoauszug_{today_str}.pdf",
+            file_name=f"{today_str}_Kontosalden aus Lexoffice.pdf",
             mime="application/pdf",
         )
 
